@@ -1,6 +1,9 @@
 package com.example.payments.model;
 
+import com.example.selector.GenerateSelector;
+
 /** Four levels below {@link Payment} — the depth that makes hand-written selectors painful. */
+@GenerateSelector
 public class FinancialInstitution {
 
     private String bic;

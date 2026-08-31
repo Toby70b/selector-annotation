@@ -6,7 +6,6 @@ import javax.annotation.processing.Messager;
 import javax.annotation.processing.ProcessingEnvironment;
 import javax.annotation.processing.RoundEnvironment;
 import javax.annotation.processing.SupportedAnnotationTypes;
-import javax.annotation.processing.SupportedOptions;
 import javax.lang.model.SourceVersion;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
@@ -38,8 +37,25 @@ import java.util.Set;
 import java.util.StringJoiner;
 
 /**
- * Generates a recursive, null-safe selector for every type annotated with
- * {@link GenerateSelector} and, transitively, for every model type reachable from it.
+ * Generates a null-safe selector for each type annotated with {@link GenerateSelector}.
+ *
+ * <p>Generation is not recursive: each annotated type produces exactly one selector, covering
+ * its own immediate properties. Chaining still works to any depth, because a property whose
+ * type is <em>also</em> annotated returns that type's selector rather than a raw value — so the
+ * chain is assembled from independently generated pieces:
+ *
+ * <pre>{@code
+ * @GenerateSelector class Payment { Party getPayee(); }
+ * @GenerateSelector class Party   { Agent getAgent(); }
+ * @GenerateSelector class Agent   { String getBic(); }
+ *
+ * PaymentSelector.of(payment).payee().agent().bic();   // still one null-safe line
+ * }</pre>
+ *
+ * Annotating the type is therefore the whole opt-in mechanism: annotated means "descend into
+ * it", unannotated means "treat it as an opaque value". That needs no package configuration,
+ * cannot generate into packages you do not own, and keeps each selector's regeneration tied to
+ * its own source file.
  *
  * <h2>What gets generated</h2>
  * For a model type {@code Payment} the processor writes {@code PaymentSelector} into
@@ -82,38 +98,24 @@ import java.util.StringJoiner;
  * keyword ({@code getDefault() -> default}) keeps its accessor name instead, since
  * {@code default()} is not a legal method name.
  *
- * <h2>Which property types are descended into</h2>
- * A property type is a <em>model type</em> — meaning a nested selector is generated for it and
- * returned — when it is a declared class, record or interface, is not an enum or annotation, is
- * not a {@code java.* / javax.* / jakarta.*} type, and sits under the base package.
- * Everything else is a <em>leaf</em> and is returned as its own nullable value. In particular
- * collections, maps, {@code Optional}, dates, enums and arrays are leaves — this processor
- * navigates object graphs, it does not iterate them.
+ * <h2>Which property types chain, and which are values</h2>
+ * A property returns a nested <em>selector</em> when its type is itself annotated with
+ * {@link GenerateSelector}. Everything else is a <em>value</em>, returned as its own nullable
+ * type: unannotated types of yours, third-party types, JDK types, enums, collections, maps,
+ * arrays and primitives (boxed so they can be null).
  *
- * <h2>Bounding the recursion</h2>
- * By default there is <b>no package bound</b>: recursion follows whatever types the model
- * references, however they are packaged, stopping only where the leaf rules above apply. That
- * is the common case and needs no configuration.
+ * <p>Collections are values rather than something to iterate: this processor navigates object
+ * graphs, it does not walk them.
  *
- * <p>A bound can be applied when a model references a third-party type you would rather treat
- * as an opaque leaf, resolved per annotated root, most specific first:
- * <ol>
- *   <li>{@code @GenerateSelector("com.acme")} — the annotation's own value;</li>
- *   <li>{@code -Aselector.basePackage=com.acme} — a project-wide default.</li>
- * </ol>
- * Each root carries its own bound through the recursion, so two roots configured differently
- * do not interfere.
+ * <p>Forgetting to annotate a nested type is visible rather than silent — the property returns
+ * the raw type instead of a selector, so any further chaining fails to compile.
  *
  * <h2>Limitations</h2>
  * Generic property types are emitted erased ({@code List<T>} becomes {@code List}), because the
  * generated selector declares no type parameters of its own to bind them to.
  */
 @SupportedAnnotationTypes("com.example.selector.GenerateSelector")
-@SupportedOptions(SelectorProcessor.OPTION_BASE_PACKAGE)
 public class SelectorProcessor extends AbstractProcessor {
-
-    /** Compiler option ({@code -A<name>=<value>}) bounding which types are descended into. */
-    static final String OPTION_BASE_PACKAGE = "selector.basePackage";
 
     /** Appended to the model type's simple name to form the selector's simple name. */
     private static final String SELECTOR_SUFFIX = "Selector";
@@ -148,16 +150,8 @@ public class SelectorProcessor extends AbstractProcessor {
     private Messager messager;
 
     /**
-     * Project-wide default from {@link #OPTION_BASE_PACKAGE}. Empty when the option was not
-     * given, in which case each root falls back to its own package — see
-     * {@link #basePackageFor(TypeElement)}.
-     */
-    private String optionBasePackage = "";
-
-    /**
-     * Fully-qualified names of model types already written, which both prevents a
-     * {@code FilerException} from writing the same file twice and terminates recursion
-     * around reference cycles such as {@code Payment -> Party -> Payment}.
+     * Fully-qualified names of model types already written, guarding against a
+     * {@code FilerException} should the same type be presented twice across rounds.
      */
     private final Set<String> alreadyGeneratedTypes = new HashSet<>();
 
@@ -168,7 +162,6 @@ public class SelectorProcessor extends AbstractProcessor {
         this.typeUtils = processingEnv.getTypeUtils();
         this.filer = processingEnv.getFiler();
         this.messager = processingEnv.getMessager();
-        this.optionBasePackage = processingEnv.getOptions().getOrDefault(OPTION_BASE_PACKAGE, "");
     }
 
     @Override
@@ -177,9 +170,9 @@ public class SelectorProcessor extends AbstractProcessor {
     }
 
     /**
-     * Seeds a work queue with the annotated root types, then drains it. Generating a selector
-     * can discover further model types (its model-typed properties), which are appended to the
-     * same queue — this is what makes generation recursive without recursing on the call stack.
+     * Generates one selector per annotated type. There is no work queue and no traversal: types
+     * reached through properties get their selectors from their own {@code @GenerateSelector},
+     * in this round or another compilation entirely.
      */
     @Override
     public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
@@ -187,24 +180,18 @@ public class SelectorProcessor extends AbstractProcessor {
             return false;
         }
 
-        Deque<PendingModelType> pendingModelTypes = new ArrayDeque<>();
         for (Element annotated : roundEnv.getElementsAnnotatedWith(GenerateSelector.class)) {
-            if (annotated instanceof TypeElement modelType && isSelectableKind(annotated.getKind())) {
-                pendingModelTypes.add(new PendingModelType(modelType, basePackageFor(modelType)));
-            } else {
+            if (!(annotated instanceof TypeElement modelType)
+                    || !isSelectableKind(annotated.getKind())) {
                 messager.printMessage(Diagnostic.Kind.ERROR,
                         "@GenerateSelector applies to a class, record or interface", annotated);
+                continue;
             }
-        }
-
-        while (!pendingModelTypes.isEmpty()) {
-            PendingModelType pending = pendingModelTypes.poll();
-            TypeElement modelType = pending.type();
             if (!alreadyGeneratedTypes.add(modelType.getQualifiedName().toString())) {
-                continue; // already written, or we have come back round a cycle
+                continue;
             }
             try {
-                writeSelectorFor(modelType, pending.basePackage(), pendingModelTypes);
+                writeSelectorFor(modelType);
             } catch (IOException e) {
                 messager.printMessage(Diagnostic.Kind.ERROR,
                         "Failed to generate selector for " + modelType.getQualifiedName()
@@ -212,32 +199,6 @@ public class SelectorProcessor extends AbstractProcessor {
             }
         }
         return true;
-    }
-
-    /**
-     * A model type waiting to be generated, carrying the base package that bounds recursion
-     * from the root it was discovered under. It travels with the type rather than living in a
-     * field so that two roots in different packages can each recurse within their own.
-     */
-    private record PendingModelType(TypeElement type, String basePackage) {
-    }
-
-    /**
-     * Resolves the optional package bound on recursion, most specific first: the annotation's
-     * own {@code value}, then the project-wide {@code -Aselector.basePackage}.
-     *
-     * <p>Returns empty when neither is set, which is the default and means <em>no package
-     * bound</em>: recursion simply follows the types the model references, stopping only at the
-     * leaf rules (JDK types, enums, collections, arrays, primitives). Most projects never need
-     * to set either — the bound exists for the case where a model references a third-party type
-     * you would rather treat as opaque.
-     */
-    private String basePackageFor(TypeElement annotatedType) {
-        GenerateSelector annotation = annotatedType.getAnnotation(GenerateSelector.class);
-        if (annotation != null && !annotation.value().isEmpty()) {
-            return annotation.value();
-        }
-        return optionBasePackage;
     }
 
     /**
@@ -298,16 +259,9 @@ public class SelectorProcessor extends AbstractProcessor {
      * The body of every method is a single expression guarded by {@code value == null}; that
      * guard, repeated at each level, is the whole null-safety mechanism.
      *
-     * @param modelType         the type to generate a selector for
-     * @param basePackage       bounds which property types are descended into, inherited from
-     *                          the annotated root this type was reached from
-     * @param pendingModelTypes queue that model-typed properties are appended to, so they get
-     *                          selectors of their own
+     * @param modelType the type to generate a selector for
      */
-    private void writeSelectorFor(TypeElement modelType,
-                                  String basePackage,
-                                  Deque<PendingModelType> pendingModelTypes)
-            throws IOException {
+    private void writeSelectorFor(TypeElement modelType) throws IOException {
 
         String packageName = elementUtils.getPackageOf(modelType).getQualifiedName().toString();
         String selectorSimpleName = selectorSimpleNameFor(modelType);
@@ -340,8 +294,20 @@ public class SelectorProcessor extends AbstractProcessor {
               .append("    public java.util.Optional<").append(modelTypeName)
               .append("> asOptional() { return java.util.Optional.ofNullable(value); }\n");
 
-        findPropertiesOf(modelType).forEach((propertyName, accessor) ->
-                appendPropertyAccessor(source, accessor, propertyName, basePackage, pendingModelTypes));
+        Map<String, ExecutableElement> properties = findPropertiesOf(modelType);
+        if (properties.isEmpty()) {
+            // A selector with only terminal methods is useless, and the usual cause is that
+            // getters exist but this processor could not see them — most often Lombok, which
+            // injects them from its own processor and so must run first on the processor path.
+            messager.printMessage(Diagnostic.Kind.WARNING,
+                    "No properties found on " + modelType.getQualifiedName()
+                            + ", so " + selectorSimpleName + " will have no accessors. If this type"
+                            + " relies on Lombok (or another processor) for its getters, add that"
+                            + " processor to annotationProcessorPaths ahead of this one.",
+                    modelType);
+        }
+        properties.forEach((propertyName, accessor) ->
+                appendPropertyAccessor(source, accessor, propertyName));
         source.append("}\n");
 
         try (Writer writer = filer.createSourceFile(selectorQualifiedName, modelType).openWriter()) {
@@ -369,26 +335,19 @@ public class SelectorProcessor extends AbstractProcessor {
      * public java.lang.Integer retryCount() { return value == null ? null : value.getRetryCount(); }
      * }</pre>
      *
-     * @param basePackage       bounds whether the property type counts as a model type
-     * @param pendingModelTypes queue a model-typed property is appended to, so that its own
-     *                          selector gets generated in turn
      */
     private void appendPropertyAccessor(StringBuilder source,
                                         ExecutableElement accessor,
-                                        String propertyName,
-                                        String basePackage,
-                                        Deque<PendingModelType> pendingModelTypes) {
+                                        String propertyName) {
 
         TypeMirror propertyType = accessor.getReturnType();
         String accessorCall = accessor.getSimpleName() + "()";
         source.append('\n');
 
-        if (isModelType(propertyType, basePackage)) {
+        if (isModelType(propertyType)) {
             TypeElement nestedModelType = (TypeElement) typeUtils.asElement(propertyType);
-            // The nested type inherits this root's base package, so recursion stays bounded
-            // the same way however deep it goes.
-            pendingModelTypes.add(new PendingModelType(nestedModelType, basePackage));
-
+            // Its selector is generated by its own @GenerateSelector — possibly in this round,
+            // possibly in a different module entirely. We only need to name it.
             String nestedSelectorName = qualify(
                     elementUtils.getPackageOf(nestedModelType).getQualifiedName().toString(),
                     selectorSimpleNameFor(nestedModelType));
@@ -479,37 +438,20 @@ public class SelectorProcessor extends AbstractProcessor {
     }
 
     /**
-     * True when the property type warrants its own selector, i.e. it is one of <em>our</em>
-     * model types rather than a scalar, a JDK type or a third-party type.
+     * True when the property should return a nested selector rather than a raw value, which is
+     * simply: the property's type carries {@link GenerateSelector} too.
+     *
+     * <p>No package heuristics are involved. A type you did not annotate — including every JDK
+     * and third-party type, which you could not annotate anyway — is a value.
      */
-    private boolean isModelType(TypeMirror propertyType, String basePackage) {
+    private boolean isModelType(TypeMirror propertyType) {
         if (propertyType.getKind() != TypeKind.DECLARED) {
-            return false; // primitives, arrays and type variables are always leaves
+            return false; // primitives, arrays and type variables are always values
         }
         Element propertyElement = typeUtils.asElement(propertyType);
-        if (!(propertyElement instanceof TypeElement declaredType)
-                || !isSelectableKind(propertyElement.getKind())) {
-            return false; // enums and annotation types are leaves
-        }
-        String qualifiedName = declaredType.getQualifiedName().toString();
-        if (qualifiedName.startsWith("java.")
-                || qualifiedName.startsWith("javax.")
-                || qualifiedName.startsWith("jakarta.")) {
-            // JDK / Jakarta types — List, Map, Optional, LocalDate, ... — are leaves.
-            return false;
-        }
-        return isUnderBasePackage(qualifiedName, basePackage);
-    }
-
-    /**
-     * Prefix match on whole package segments, so a base package of {@code com.acme.model} does
-     * not accidentally capture {@code com.acme.modelling}. An empty base package — only
-     * reachable for a root in the default package — imposes no restriction.
-     */
-    private boolean isUnderBasePackage(String qualifiedName, String basePackage) {
-        return basePackage.isEmpty()
-                || qualifiedName.equals(basePackage)
-                || qualifiedName.startsWith(basePackage + ".");
+        return propertyElement instanceof TypeElement declaredType
+                && isSelectableKind(declaredType.getKind())
+                && declaredType.getAnnotation(GenerateSelector.class) != null;
     }
 
     /**

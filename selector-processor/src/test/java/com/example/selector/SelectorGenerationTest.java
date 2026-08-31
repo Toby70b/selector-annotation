@@ -28,7 +28,7 @@ class SelectorGenerationTest {
     @BeforeEach
     void compileFixture() {
         result = SelectorCompilation
-                .compile(workDir, TestModels.BASE_PACKAGE, TestModels.paymentGraph())
+                .compile(workDir, TestModels.paymentGraph())
                 .assertSucceeded();
     }
 
@@ -64,7 +64,7 @@ class SelectorGenerationTest {
         @ParameterizedTest
         @ValueSource(strings = {
                 "com.acme.model.StatusSelector",      // enum
-                "com.thirdparty.VendorSelector",      // outside -Aselector.basePackage
+                "com.thirdparty.VendorSelector",      // not annotated
                 "com.acme.model.BaseEntitySelector"}) // a supertype, not a property type
         @DisplayName("no selector for enums, out-of-package types or supertypes")
         void doesNotGenerateSelectorsForNonModelTypes(String selectorTypeName) {

@@ -4,14 +4,15 @@
 
 ```
 selector-annotation/
-├── pom.xml                 aggregator (com.example:selector-parent)
-├── selector-processor/     the annotation + processor — STANDALONE, no <parent>
-└── selector-example/       a worked example: annotated models + a runnable demo
+├── pom.xml                  aggregator (com.example:selector-parent)
+├── selector-processor/      the annotation + processor — STANDALONE, no <parent>
+├── selector-example/        a worked example: annotated models + a runnable demo
+└── selector-lombok-example/ the same, with Lombok-generated getters, to prove that path works
 ```
 
 `selector-processor` deliberately declares no `<parent>`, so you can copy the directory into
 another repository, or `mvn deploy` it, without dragging this aggregator along. The aggregator
-lists it as a module only so a root build compiles both in order.
+lists it as a module only so a root build compiles everything in order.
 
 Build and run everything:
 
@@ -52,16 +53,17 @@ Copy the build configuration from [`selector-example/pom.xml`](selector-example/
 Both entries are needed. `annotationProcessorPaths` sets `-processorpath`, which is separate
 from the compile classpath, so the annotation symbol still needs the `provided` dependency.
 
-No compiler arguments are required. Recursion follows whatever types your model references, so
-models spread across packages need no configuration — see
-[Bounding the recursion](#bounding-the-recursion) for the one case where you might want to
-restrict it.
+No compiler arguments are required, and there is nothing to configure — see
+[Scope is the annotation](#scope-is-the-annotation-and-nothing-else).
 
-### 3. Annotate your root type(s)
+### 3. Annotate every type you want to chain through
 
-Put `@GenerateSelector` on the aggregate roots you navigate from — the payment, the payee, the
-message envelope. You do **not** annotate the nested types; recursion covers them. You can
-annotate several roots; shared nested types are still generated once.
+Put `@GenerateSelector` on each model in the chain — the payment, the party, the agent. Each one
+gets its own selector, generated independently. A property whose type is annotated returns that
+type's selector and the chain continues; a property whose type is not returns the raw value.
+
+Miss one and it shows up at compile time rather than silently: the property returns the raw type,
+so chaining any further off it stops compiling.
 
 ### 4. Build
 
@@ -92,12 +94,18 @@ This determines whether it works out of the box.
   of the box; this is the common case for API model objects.
 - **Java records** — works out of the box. Record accessors are `bic()` rather than `getBic()`,
   so they are picked up by record component rather than by naming convention.
-- **Lombok (`@Data` / `@Getter`)** — Lombok injects getters via its *own* processor, and by
-  default another annotation processor won't see them, so you'd get selectors missing those
-  properties. Fix: add both `org.projectlombok:lombok` **and**
-  `org.projectlombok:lombok-mapstruct-binding` to `annotationProcessorPaths` (see the commented
-  block in `selector-example/pom.xml`). Despite the name, that binding is the standard fix for
-  "my annotation processor can't see Lombok's getters." Test it on one model before rolling out.
+- **Lombok (`@Data` / `@Getter`)** — works, **provided Lombok is on `annotationProcessorPaths`
+  ahead of this processor**. This is verified end to end by `selector-lombok-example`, against
+  Lombok 1.18.40: `@Data` getters, `is`-style booleans, boxed primitives and chaining through
+  Lombok types all come out correctly.
+
+  `lombok-mapstruct-binding` turned out **not** to be needed — listing `lombok` itself first on
+  the processor path is sufficient. Add the binding only if you also use MapStruct.
+
+  The failure mode is worth knowing because it is quiet: if Lombok is a plain dependency but
+  *not* on `annotationProcessorPaths`, the build **succeeds** and you get a selector with only
+  the terminal methods and no properties at all. The processor now emits a warning naming this
+  as the likely cause, but it is a warning, not an error — so it will scroll past in CI.
 
 If you're unsure which bucket your models fall in, generate against a single model first and
 eyeball the generated selector — every property you expect should have a method.
@@ -110,12 +118,12 @@ eyeball the generated selector — every property you expect should have a metho
 when the return type is `boolean`/`Boolean`; record component accessors. Inherited getters are
 included. `getClass()` is excluded.
 
-**Descended into** (returns a nested selector) when the property type is a declared class, record
-or interface outside `java.* / javax.* / jakarta.*` — that is, any type of yours the model
-references. Package layout is irrelevant unless you set a bound.
+**Returns a nested selector** when the property's type is itself annotated with
+`@GenerateSelector`. Package layout is irrelevant — only the annotation matters.
 
-**Treated as a leaf** (returns the raw nullable value): everything else — enums, collections,
-maps, `Optional`, dates, arrays, and primitives (boxed so they can be null).
+**Returns the raw nullable value** for everything else: unannotated types of yours, third-party
+types, JDK types, enums, collections, maps, `Optional`, dates, arrays, and primitives (boxed so
+they can be null).
 
 **Naming** follows JavaBeans: `getBic() → bic()`, and an acronym keeps its case,
 `getURL() → URL()`. A property whose name would be a Java keyword keeps its accessor name
@@ -129,32 +137,33 @@ emitted file cannot fail to compile because of an unimported or ambiguous simple
 
 ---
 
-## Bounding the recursion
+## Scope is the annotation, and nothing else
 
-**By default there is no bound.** Recursion follows the types your model actually references,
-wherever they live, stopping only at the leaf rules above (JDK types, enums, collections, arrays,
-primitives). Package layout is irrelevant — `com.acme.payments.Payment` referencing
-`com.acme.parties.Party` just works, with no configuration.
+There is no configuration — no base package, no compiler args. Annotating a type means "chain
+into it"; not annotating it means "return it as a value". That has some useful consequences:
 
-You only need a bound if a model references a **third-party type** you would rather treat as an
-opaque value than generate a selector for. Two ways, most specific first:
+- **It cannot generate into packages you do not own.** Third-party and JDK types can't be
+  annotated, so they are always values. No split packages, no surprise selectors for library
+  types.
+- **You only generate what you use.** Annotate the twenty models you actually navigate, not
+  every type reachable from them.
+- **Regeneration tracks the source file.** Each selector is generated from its own annotated
+  type, so a change to that type regenerates its selector — rather than depending on some
+  distant root being recompiled.
+- **Cross-module works.** A model in another module carries its own annotation and generates
+  its own selector there; this module just references it.
 
-1. **`@GenerateSelector("com.acme")`** — on the root, keeps generation to your own code;
-2. **`-Aselector.basePackage=com.acme`** in `compilerArgs` — the same thing project-wide.
-
-Each root carries its own bound through the recursion, so roots configured differently do not
-interfere with each other.
+The cost is one annotation per model instead of one per graph. If your models come from
+openapi-generator, `--additional-model-type-annotations` can apply it to all of them.
 
 ---
 
 ## Other notes
 
-- **Matching is on whole package segments**, so `com.acme.model` will not capture
-  `com.acme.modelling`.
 - **Collections**: per-element navigation into `List<Foo>` is intentionally out of scope. The
   selector navigates object graphs; it does not iterate them.
-- **Cycles and diamonds** (`A → B → A`, or two properties of the same type) are handled — each
-  type is generated exactly once.
+- **Cycles and diamonds** (`A → B → A`, or two properties of the same type) are fine — each
+  annotated type produces exactly one selector, and selectors only reference each other by name.
 - **Reserved names**: a property named `of`, `orNull`, `orElse` or `asOptional` is skipped, so it
   cannot clash with the terminal methods.
 - **Generics**: type variables are erased in the generated source (`List<T>` becomes `List`),
@@ -166,14 +175,13 @@ interfere with each other.
 - **Spring Boot fat jar**: `provided` scope plus the processor path keep the annotation and
   processor out of your runtime jar; `spring-boot-maven-plugin` repackage excludes provided deps.
 - **Gradle**: `annotationProcessor project(':selector-processor')` plus
-  `compileOnly project(':selector-processor')`, and
-  `options.compilerArgs << '-Aselector.basePackage=...'`.
+  `compileOnly project(':selector-processor')`. Nothing else — no compiler args.
 
 ---
 
 ## Tests
 
-`selector-processor` has 70 tests, run with `mvn -pl selector-processor test`. They invoke a real
+`selector-processor` has 67 tests, run with `mvn -pl selector-processor test`. They invoke a real
 `javac` with the processor attached ([`SelectorCompilation`](selector-processor/src/test/java/com/example/selector/SelectorCompilation.java)),
 then assert on both the emitted source and the compiled runtime behaviour:
 
@@ -187,7 +195,7 @@ then assert on both the emitted source and the compiled runtime behaviour:
 - [`SelectorEdgeCaseTest`](selector-processor/src/test/java/com/example/selector/SelectorEdgeCaseTest.java)
   — records, interfaces, generics erasure, nested model types, keyword property names, covariant
   overrides, type-use annotations, misuse of the annotation (enum / annotation type both produce
-  a clear compile error), base-package boundaries, and reserved-name clashes.
+  a clear compile error), opting a type in or leaving it out, and reserved-name clashes.
 
 Several of these assert only that compilation *succeeds* — that is the point: each covers a case
 that previously emitted Java which did not compile.

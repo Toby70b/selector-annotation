@@ -13,8 +13,6 @@ import java.util.Map;
  */
 final class TestModels {
 
-    static final String BASE_PACKAGE = "com.acme.model";
-
     private TestModels() {
     }
 
@@ -93,7 +91,7 @@ final class TestModels {
                     public Map<String, Amount> getBreakdown() { return breakdown; }
                     public LocalDate getValueDate() { return valueDate; }     // java.*
                     public double[] getRates() { return rates; }              // array
-                    public Vendor getVendor() { return vendor; }              // outside basePackage
+                    public Vendor getVendor() { return vendor; }              // not annotated -> value
 
                     // JavaBeans acronym rule: getURL -> URL, not uRL
                     public String getURL() { return url; }
@@ -124,6 +122,9 @@ final class TestModels {
         sources.put("com.acme.model.Party", """
                 package com.acme.model;
 
+                import com.example.selector.GenerateSelector;
+
+                @GenerateSelector
                 public class Party {
                     private String name;
                     private Agent agent;
@@ -144,6 +145,9 @@ final class TestModels {
         sources.put("com.acme.model.Agent", """
                 package com.acme.model;
 
+                import com.example.selector.GenerateSelector;
+
+                @GenerateSelector
                 public class Agent {
                     private FinancialInstitution financialInstitution;
                     public FinancialInstitution getFinancialInstitution() { return financialInstitution; }
@@ -154,6 +158,9 @@ final class TestModels {
         sources.put("com.acme.model.FinancialInstitution", """
                 package com.acme.model;
 
+                import com.example.selector.GenerateSelector;
+
+                @GenerateSelector
                 public class FinancialInstitution {
                     private String bic;
                     public String getBic() { return bic; }
@@ -164,8 +171,10 @@ final class TestModels {
         sources.put("com.acme.model.Amount", """
                 package com.acme.model;
 
+                import com.example.selector.GenerateSelector;
                 import java.math.BigDecimal;
 
+                @GenerateSelector
                 public class Amount {
                     private BigDecimal value;
                     private String currency;
@@ -184,7 +193,7 @@ final class TestModels {
                 public enum Status { PENDING, SETTLED, REJECTED }
                 """);
 
-        // Outside the configured base package: must be treated as a leaf.
+        // Not annotated (and in a package we do not own): must be treated as a value.
         sources.put("com.thirdparty.Vendor", """
                 package com.thirdparty;
 

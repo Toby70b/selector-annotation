@@ -1,6 +1,9 @@
 package com.example.payments.model;
 
-/** A payee or payer. Reached from {@link Payment}, so it gets a selector by recursion. */
+import com.example.selector.GenerateSelector;
+
+/** A payee or payer. Annotated in its own right, so Payment can chain into it. */
+@GenerateSelector
 public class Party {
 
     private String name;
