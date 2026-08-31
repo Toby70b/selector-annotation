@@ -1,6 +1,9 @@
 package com.example.payments.model;
 
+import com.example.selector.GenerateSelector;
+
 /** The servicing agent for a {@link Party}. */
+@GenerateSelector
 public class Agent {
 
     private String name;

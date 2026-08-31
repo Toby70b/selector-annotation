@@ -14,15 +14,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Cases that sit outside the happy path: alternative declaration forms, generics, misuse of the
- * annotation, and the boundaries of the {@code selector.basePackage} option.
+ * annotation, and what opting a type in (or leaving it out) does to the generated source.
  */
 class SelectorEdgeCaseTest {
 
     @TempDir
     Path workDir;
 
-    private SelectorCompilation.Result compile(String basePackage, Map<String, String> sources) {
-        return SelectorCompilation.compile(workDir, basePackage, sources);
+    private SelectorCompilation.Result compile(Map<String, String> sources) {
+        return SelectorCompilation.compile(workDir, sources);
     }
 
     private static Map<String, String> sources(String... typeNameThenSource) {
@@ -40,7 +40,7 @@ class SelectorEdgeCaseTest {
         @Test
         @DisplayName("component accessors become properties, despite having no get prefix")
         void generatesSelectorForRecordComponents() {
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
+            SelectorCompilation.Result result = compile(sources(
                     "com.acme.model.Money", """
                             package com.acme.model;
 
@@ -61,7 +61,7 @@ class SelectorEdgeCaseTest {
         @Test
         @DisplayName("recursion works through nested records")
         void recursesThroughNestedRecords() {
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
+            SelectorCompilation.Result result = compile(sources(
                     "com.acme.model.Order", """
                             package com.acme.model;
 
@@ -73,6 +73,9 @@ class SelectorEdgeCaseTest {
                     "com.acme.model.Customer", """
                             package com.acme.model;
 
+                            import com.example.selector.GenerateSelector;
+
+                            @GenerateSelector
                             public record Customer(String name) { }
                             """)).assertSucceeded();
 
@@ -89,7 +92,7 @@ class SelectorEdgeCaseTest {
         @Test
         @DisplayName("getters declared on an interface become properties")
         void generatesSelectorForInterface() {
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
+            SelectorCompilation.Result result = compile(sources(
                     "com.acme.model.HasReference", """
                             package com.acme.model;
 
@@ -115,7 +118,7 @@ class SelectorEdgeCaseTest {
         @Test
         @DisplayName("type variables are erased, so the generated selector still compiles")
         void erasesTypeVariables() {
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
+            SelectorCompilation.Result result = compile(sources(
                     "com.acme.model.Holder", """
                             package com.acme.model;
 
@@ -152,7 +155,7 @@ class SelectorEdgeCaseTest {
         @Test
         @DisplayName("an enum is rejected with a clear error")
         void rejectsEnum() {
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
+            SelectorCompilation.Result result = compile(sources(
                     "com.acme.model.Status", """
                             package com.acme.model;
 
@@ -171,7 +174,7 @@ class SelectorEdgeCaseTest {
         @Test
         @DisplayName("an annotation type is rejected")
         void rejectsAnnotationType() {
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
+            SelectorCompilation.Result result = compile(sources(
                     "com.acme.model.Marker", """
                             package com.acme.model;
 
@@ -186,71 +189,11 @@ class SelectorEdgeCaseTest {
     }
 
     @Nested
-    @DisplayName("the selector.basePackage option")
-    class BasePackageOption {
+    @DisplayName("opting in per type")
+    class OptingIn {
 
-        @Test
-        @DisplayName("matches whole package segments, not bare prefixes")
-        void doesNotMatchPartialPackageSegment() {
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
-                    "com.acme.model.Root", """
-                            package com.acme.model;
-
-                            import com.example.selector.GenerateSelector;
-                            import com.acme.modelling.Sneaky;
-
-                            @GenerateSelector
-                            public class Root {
-                                public Sneaky getSneaky() { return null; }
-                            }
-                            """,
-                    "com.acme.modelling.Sneaky", """
-                            package com.acme.modelling;
-
-                            public class Sneaky {
-                                public String getName() { return null; }
-                            }
-                            """)).assertSucceeded();
-
-            // "com.acme.modelling" starts with "com.acme.model" as a string, but is a different
-            // package, so it must be treated as a leaf.
-            assertFalse(result.hasGenerated("com.acme.modelling.SneakySelector"),
-                    "generated: " + result.generatedTypeNames());
-            assertTrue(result.generatedSource("com.acme.model.RootSelector")
-                    .contains("public com.acme.modelling.Sneaky sneaky()"));
-        }
-
-        @Test
-        @DisplayName("unset by default: recursion follows every referenced type outside the JDK")
-        void unboundedByDefault() {
-            SelectorCompilation.Result result =
-                    compile(null, TestModels.paymentGraph()).assertSucceeded();
-
-            assertTrue(result.hasGenerated("com.acme.model.PartySelector"));
-            assertTrue(result.hasGenerated("com.acme.model.FinancialInstitutionSelector"));
-            assertTrue(result.hasGenerated("com.thirdparty.VendorSelector"),
-                    "with no bound set, a referenced third-party type is descended into too; "
-                            + "generated: " + result.generatedTypeNames());
-        }
-
-        @Test
-        @DisplayName("setting a bound keeps generation to your own code")
-        void boundExcludesThirdPartyTypes() {
-            SelectorCompilation.Result result =
-                    compile("com.acme", TestModels.paymentGraph()).assertSucceeded();
-
-            assertTrue(result.hasGenerated("com.acme.model.PartySelector"));
-            assertFalse(result.hasGenerated("com.thirdparty.VendorSelector"),
-                    "generated: " + result.generatedTypeNames());
-        }
-    }
-
-    @Nested
-    @DisplayName("choosing the base package")
-    class BasePackageResolution {
-
-        /** A root in one package with a property type in a sibling package. */
-        private Map<String, String> siblingPackages(String annotation) {
+        /** A root referencing a type in a sibling package, annotated or not. */
+        private Map<String, String> twoPackages(String partyAnnotation) {
             return sources(
                     "com.acme.payments.Payment", """
                             package com.acme.payments;
@@ -258,65 +201,61 @@ class SelectorEdgeCaseTest {
                             import com.example.selector.GenerateSelector;
                             import com.acme.parties.Party;
 
-                            %s
+                            @GenerateSelector
                             public class Payment {
                                 public Party getPayee() { return null; }
                             }
-                            """.formatted(annotation),
+                            """,
                     "com.acme.parties.Party", """
                             package com.acme.parties;
 
+                            import com.example.selector.GenerateSelector;
+
+                            %s
                             public class Party {
                                 public String getName() { return null; }
                             }
-                            """);
+                            """.formatted(partyAnnotation));
         }
 
         @Test
-        @DisplayName("by default a referenced type in a sibling package is followed")
-        void followsReferencesAcrossPackagesByDefault() {
-            SelectorCompilation.Result result =
-                    compile(null, siblingPackages("@GenerateSelector")).assertSucceeded();
-
-            // Payment is in com.acme.payments and Party in com.acme.parties: package layout
-            // does not matter, only that Payment references Party.
-            assertTrue(result.hasGenerated("com.acme.parties.PartySelector"),
-                    "generated: " + result.generatedTypeNames());
-        }
-
-        @Test
-        @DisplayName("the annotation's value narrows it, with no compiler args")
-        void annotationValueNarrowsTheBound() {
-            SelectorCompilation.Result result =
-                    compile(null, siblingPackages("@GenerateSelector(\"com.acme.payments\")"))
-                            .assertSucceeded();
-
-            assertFalse(result.hasGenerated("com.acme.parties.PartySelector"),
-                    "com.acme.parties is outside the declared bound; generated: "
-                            + result.generatedTypeNames());
-        }
-
-        @Test
-        @DisplayName("the compiler option still works as a project-wide bound")
-        void compilerOptionStillApplies() {
-            SelectorCompilation.Result result =
-                    compile("com.acme.payments", siblingPackages("@GenerateSelector"))
-                            .assertSucceeded();
+        @DisplayName("an unannotated property type is returned as a plain value")
+        void unannotatedTypeIsAValue() {
+            SelectorCompilation.Result result = compile(twoPackages("")).assertSucceeded();
 
             assertFalse(result.hasGenerated("com.acme.parties.PartySelector"),
                     "generated: " + result.generatedTypeNames());
+            assertTrue(result.generatedSource("com.acme.payments.PaymentSelector")
+                            .contains("public com.acme.parties.Party payee()"),
+                    result.generatedSource("com.acme.payments.PaymentSelector"));
         }
 
         @Test
-        @DisplayName("the annotation wins over the compiler option")
-        void annotationBeatsCompilerOption() {
-            // The option alone would exclude Party; the annotation widens it back to com.acme.
+        @DisplayName("annotating it makes the property chain instead")
+        void annotatedTypeChains() {
             SelectorCompilation.Result result =
-                    compile("com.acme.payments", siblingPackages("@GenerateSelector(\"com.acme\")"))
-                            .assertSucceeded();
+                    compile(twoPackages("@GenerateSelector")).assertSucceeded();
 
+            // Package layout is irrelevant: the two types are in unrelated packages and chain
+            // purely because both carry the annotation.
             assertTrue(result.hasGenerated("com.acme.parties.PartySelector"),
                     "generated: " + result.generatedTypeNames());
+            assertTrue(result.generatedSource("com.acme.payments.PaymentSelector")
+                    .contains("public com.acme.parties.PartySelector payee()"));
+        }
+
+        @Test
+        @DisplayName("types you cannot annotate are always values")
+        void thirdPartyAndJdkTypesStayValues() {
+            SelectorCompilation.Result result =
+                    compile(TestModels.paymentGraph()).assertSucceeded();
+
+            // Vendor is "third-party" fixture code with no annotation, so no selector is
+            // written into its package — the processor cannot generate where you have not asked.
+            assertFalse(result.hasGenerated("com.thirdparty.VendorSelector"),
+                    "generated: " + result.generatedTypeNames());
+            assertTrue(result.generatedSource("com.acme.model.PaymentSelector")
+                    .contains("public com.thirdparty.Vendor vendor()"));
         }
     }
 
@@ -327,7 +266,7 @@ class SelectorEdgeCaseTest {
         @Test
         @DisplayName("an inner class is referenced by qualified name and gets a flattened selector")
         void handlesNestedModelTypes() {
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
+            SelectorCompilation.Result result = compile(sources(
                     "com.acme.model.Envelope", """
                             package com.acme.model;
 
@@ -337,6 +276,7 @@ class SelectorEdgeCaseTest {
                             public class Envelope {
                                 public Header getHeader() { return null; }
 
+                                @GenerateSelector
                                 public static class Header {
                                     public String getMessageId() { return null; }
                                 }
@@ -364,7 +304,7 @@ class SelectorEdgeCaseTest {
         @Test
         @DisplayName("fall back to the accessor name rather than emitting an illegal method")
         void doesNotEmitKeywordMethodNames() {
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
+            SelectorCompilation.Result result = compile(sources(
                     "com.acme.model.Config", """
                             package com.acme.model;
 
@@ -397,7 +337,7 @@ class SelectorEdgeCaseTest {
         @Test
         @DisplayName("the most specific return type wins")
         void prefersTheNarrowestReturnType() {
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
+            SelectorCompilation.Result result = compile(sources(
                     "com.acme.model.Specific", """
                             package com.acme.model;
 
@@ -431,7 +371,7 @@ class SelectorEdgeCaseTest {
         @Test
         @DisplayName("do not leak into the generated source")
         void stripsTypeUseAnnotations() {
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
+            SelectorCompilation.Result result = compile(sources(
                     "com.acme.model.Annotated", """
                             package com.acme.model;
 
@@ -477,7 +417,7 @@ class SelectorEdgeCaseTest {
         void warnsWhenNoPropertiesAreFound() {
             // This is what a Lombok model looks like when Lombok was left off the processor
             // path: fields, but no getters for this processor to see.
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
+            SelectorCompilation.Result result = compile(sources(
                     "com.acme.model.Fieldsonly", """
                             package com.acme.model;
 
@@ -504,7 +444,7 @@ class SelectorEdgeCaseTest {
         @Test
         @DisplayName("properties clashing with terminal methods are skipped, keeping the selector valid")
         void skipsPropertiesClashingWithTerminals() {
-            SelectorCompilation.Result result = compile("com.acme.model", sources(
+            SelectorCompilation.Result result = compile(sources(
                     "com.acme.model.Awkward", """
                             package com.acme.model;
 

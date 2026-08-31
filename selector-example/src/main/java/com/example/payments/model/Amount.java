@@ -1,8 +1,11 @@
 package com.example.payments.model;
 
+import com.example.selector.GenerateSelector;
+
 import java.math.BigDecimal;
 
-/** A monetary amount. {@code BigDecimal} is a {@code java.*} type, so it stays a leaf. */
+/** A monetary amount. {@code BigDecimal} is a JDK type, so it stays a plain value. */
+@GenerateSelector
 public class Amount {
 
     private BigDecimal value;

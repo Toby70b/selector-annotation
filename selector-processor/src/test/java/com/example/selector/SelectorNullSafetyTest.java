@@ -32,7 +32,7 @@ class SelectorNullSafetyTest {
     @BeforeAll
     static void compileFixtureOnce(@TempDir Path workDir) {
         models = SelectorCompilation
-                .compile(workDir, TestModels.BASE_PACKAGE, TestModels.paymentGraph())
+                .compile(workDir, TestModels.paymentGraph())
                 .assertSucceeded()
                 .classLoader();
     }

@@ -37,10 +37,9 @@ final class SelectorCompilation {
     /**
      * Compiles {@code sourcesByTypeName} with the selector processor attached.
      *
-     * @param workDir     temporary directory for generated sources and class files
-     * @param basePackage value for {@code -Aselector.basePackage}, or null to leave it unset
+     * @param workDir temporary directory for generated sources and class files
      */
-    static Result compile(Path workDir, String basePackage, Map<String, String> sourcesByTypeName) {
+    static Result compile(Path workDir, Map<String, String> sourcesByTypeName) {
         Path generatedSourceDir = workDir.resolve("generated-sources");
         Path classesDir = workDir.resolve("classes");
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
@@ -59,9 +58,6 @@ final class SelectorCompilation {
                 // No -proc flag: it is JDK 21+ only, and setProcessors below already runs the
                 // processor explicitly, so processing happens on JDK 17 too.
                 List<String> options = new ArrayList<>();
-                if (basePackage != null) {
-                    options.add("-A" + SelectorProcessor.OPTION_BASE_PACKAGE + "=" + basePackage);
-                }
 
                 List<JavaFileObject> compilationUnits = sourcesByTypeName.entrySet().stream()
                         .map(entry -> inMemorySource(entry.getKey(), entry.getValue()))

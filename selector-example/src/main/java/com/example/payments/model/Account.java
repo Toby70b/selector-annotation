@@ -1,6 +1,9 @@
 package com.example.payments.model;
 
+import com.example.selector.GenerateSelector;
+
 /** The account being credited. */
+@GenerateSelector
 public class Account {
 
     private String accountNumber;
